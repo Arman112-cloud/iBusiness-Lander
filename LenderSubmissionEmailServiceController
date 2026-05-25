@@ -1,0 +1,458 @@
+/**
+* @description       : 
+* @author            : ChangeMeIn@UserSettingsUnder.SFDoc
+* @group             : 
+* @last modified on  : 03-19-2026
+* @last modified by  : ChangeMeIn@UserSettingsUnder.SFDoc
+**/
+public with sharing class LenderSubmissionEmailServiceController {
+    
+    // Wrapper for UI document list
+    public class DocumentWrapper {
+        @AuraEnabled public String Id;
+        @AuraEnabled public String Name;
+        @AuraEnabled public String Source;      // Attachment or File
+        @AuraEnabled public String ContentType;
+        @AuraEnabled public String VersionId;   // only for File
+    }
+    
+    @AuraEnabled(cacheable=true)
+    public static List<DocumentWrapper> getAllDocuments(String opportunityId){
+        try {
+            List<DocumentWrapper> docs = new List<DocumentWrapper>();
+            
+            if (String.isBlank(opportunityId)) {
+                return docs;
+            }
+            
+            // Old Attachments
+            for (Attachment att : [
+                SELECT Id, Name, ContentType
+                FROM Attachment
+                WHERE ParentId = :opportunityId
+                AND (
+                    Name LIKE '%Funding Application%' OR
+                    Name LIKE '%Bank Statement%'
+                )
+            ]) {
+                DocumentWrapper d = new DocumentWrapper();
+                d.Id = att.Id;
+                d.Name = att.Name;
+                d.Source = 'Attachment';
+                d.ContentType = att.ContentType;
+                d.VersionId = null;
+                docs.add(d);
+            }
+            
+            // New Salesforce Files
+            for (ContentDocumentLink cdl : [
+                SELECT ContentDocumentId,
+                ContentDocument.Title,
+                ContentDocument.FileExtension,
+                ContentDocument.FileType,
+                ContentDocument.LatestPublishedVersionId
+                FROM ContentDocumentLink
+                WHERE LinkedEntityId = :opportunityId
+                AND (
+                    ContentDocument.Title LIKE '%Funding Application%' OR
+                    ContentDocument.Title LIKE '%Bank Statement%' 
+                )
+            ]) {
+                DocumentWrapper d = new DocumentWrapper();
+                d.Id = cdl.ContentDocumentId;
+                
+                String fileName = cdl.ContentDocument.Title;
+                if (String.isNotBlank(cdl.ContentDocument.FileExtension)) {
+                    fileName += '.' + cdl.ContentDocument.FileExtension;
+                }
+                
+                d.Name = fileName;
+                d.Source = 'File';
+                d.ContentType = cdl.ContentDocument.FileType;
+                d.VersionId = cdl.ContentDocument.LatestPublishedVersionId;
+                docs.add(d);
+            }
+            
+            return docs;
+        } catch (Exception e) {
+            throw new AuraHandledException(e.getMessage());
+        }
+    }
+    @AuraEnabled(cacheable=true)
+    public static List<Account> getFunders(){
+        try {
+            List<Account> funders = [SELECT Id,Name,Type,AccountSource FROM account where type = 'Banker'];
+            return funders;
+            
+        } catch (Exception e) {
+            throw new AuraHandledException(e.getMessage());
+        }
+    }
+    @AuraEnabled
+    public static String sendEmailsToFunders(String lenderEmailPayload, String selectedAttachments, String opportunityId){
+        
+        system.debug('###lenderEmailPayload--'+lenderEmailPayload);
+        system.debug('##selectedAttachments--'+selectedAttachments);
+        system.debug('###opportunityId--'+opportunityId);
+        try {
+            // Deserialize JSON payload into Apex wrapper list
+            List<LenderEmailWrapper> payloadList = (List<LenderEmailWrapper>) JSON.deserialize(lenderEmailPayload, List<LenderEmailWrapper>.class);
+            // Collect items from payload
+            Set<Id> lenderIds  = new Set<Id>();
+            Map<Id, LenderEmailWrapper> lenderPayloadMap = new Map<Id, LenderEmailWrapper>();
+            for(LenderEmailWrapper item : payloadList){
+                if(item.lenderId != null){
+                    Id lenderAccId = (Id)item.lenderId;
+                    lenderIds.add(lenderAccId);
+                    lenderPayloadMap.put(lenderAccId, item);
+                }
+            }
+            System.debug('#### lender Ids:'+lenderIds );
+            String oppoName = [SELECT Id, Name FROM Opportunity WHERE Id = :opportunityId].Name;
+            system.debug('oppoName--'+oppoName);
+            // Build a map of Account Name → Contacts
+            Set<Id> funderAccountIds = new Set<Id>();
+            Map<Id, String> accountIdToName = new Map<Id, String>();
+            Map<Id, String> accountIdToEmail = new Map<Id, String>();
+            
+            for (Account acc : [SELECT Id, Name,tdc_tvte__EmailAccount__c FROM Account WHERE Id IN :lenderIds]) {
+                system.debug('acc--'+acc);
+                funderAccountIds.add(acc.Id);
+                accountIdToEmail.put(acc.Id, acc.tdc_tvte__EmailAccount__c);
+                accountIdToName.put(acc.Id, acc.Name);
+            }
+            system.debug('funderAccountIds--'+funderAccountIds);
+            system.debug('accountIdToName--'+accountIdToName);
+            // Map AccountId → List of Contacts
+            Map<Id, List<Contact>> accountIdToContacts = new Map<Id, List<Contact>>();
+            for (Contact con : [SELECT Id, Email, AccountId FROM Contact WHERE AccountId IN :funderAccountIds AND Email != null]) {
+                if (!accountIdToContacts.containsKey(con.AccountId)) {
+                    accountIdToContacts.put(con.AccountId, new List<Contact>());
+                }
+                accountIdToContacts.get(con.AccountId).add(con);
+            }
+            
+            List<Object> rawDocs = (List<Object>) JSON.deserializeUntyped(selectedAttachments);
+            System.debug('### rawDocs -- ' + rawDocs);
+            
+            Set<Id> attachmentIds = new Set<Id>();
+            Set<Id> versionIds = new Set<Id>();
+            
+            for (Object obj : rawDocs) {
+                Map<String, Object> row = (Map<String, Object>) obj;
+                String source = (String) row.get('Source');
+                
+                if (source == 'Attachment' && row.get('Id') != null) {
+                    attachmentIds.add((Id) row.get('Id'));
+                } else if (source == 'File' && row.get('VersionId') != null) {
+                    versionIds.add((Id) row.get('VersionId'));
+                }
+            }
+            
+            
+            
+            List<Messaging.EmailFileAttachment> emailAttachments = new List<Messaging.EmailFileAttachment>();
+            
+            // Old Attachments
+            if (!attachmentIds.isEmpty()) {
+                List<Attachment> oldFiles = [
+                    SELECT Id, Name, Body, ContentType
+                    FROM Attachment
+                    WHERE Id IN :attachmentIds
+                ];
+                
+                for (Attachment att : oldFiles) {
+                    Messaging.EmailFileAttachment efa = new Messaging.EmailFileAttachment();
+                    efa.setFileName(att.Name);
+                    efa.setBody(att.Body);
+                    efa.setContentType(att.ContentType);
+                    emailAttachments.add(efa);
+                }
+            }
+            
+            // New Files
+            if (!versionIds.isEmpty()) {
+                List<ContentVersion> newFiles = [
+                    SELECT Id, Title, FileExtension, VersionData
+                    FROM ContentVersion
+                    WHERE Id IN :versionIds
+                ];
+                
+                for (ContentVersion cv : newFiles) {
+                    Messaging.EmailFileAttachment efa = new Messaging.EmailFileAttachment();
+                    
+                    if (cv.VersionData != null && cv.VersionData.size() > 0) {
+                        String preview = EncodingUtil.base64Encode(cv.VersionData).left(20);
+                        System.debug('### Base64 preview: ' + preview);
+                        // PDF files always start with JVBERi in base64 (which is %PDF in ASCII)
+                        System.debug('### Is real PDF? ' + preview.startsWith('JVBERi'));
+                    }
+                    
+                    String fullFileName = cv.Title;
+                    if (String.isNotBlank(cv.FileExtension)) {
+                        fullFileName += '.' + cv.FileExtension;
+                    }
+                    
+                    efa.setFileName(fullFileName);
+                    efa.setBody(cv.VersionData);
+                    efa.setContentType(getMimeType(cv.FileExtension));
+                    emailAttachments.add(efa);
+                }
+            }
+            system.debug('emailAttachments--'+emailAttachments);
+            
+            EmailTemplate et = [SELECT Id FROM EmailTemplate WHERE Name = 'Lender Submission Email' LIMIT 1];
+            system.debug('et--'+ et);
+            
+            OrgWideEmailAddress orgEmail = [SELECT Id FROM OrgWideEmailAddress WHERE DisplayName = 'Lender Submission' LIMIT 1];
+            system.debug('orgEmail--'+ orgEmail);
+            
+            List<Messaging.SingleEmailMessage> emailsToSend = new List<Messaging.SingleEmailMessage>();
+            List<Id> lenderOrder = new List<Id>();
+            List<Lender_Submission__c> submissionsToInsert = new List<Lender_Submission__c>();
+            String contactEmails = '';
+            List<String> contactEmailList = new List<String>();
+            
+            // Loop per funder account
+            for (Id accountId : funderAccountIds) {
+                List<Contact> contacts = accountIdToContacts.get(accountId);
+                if (contacts == null) {
+                    contacts = new List<Contact>();
+                }
+                
+                LenderEmailWrapper wrapper = lenderPayloadMap.get(accountId);
+                
+                
+                /*List<String> toAddresses = new List<String>();
+
+String funderEmail = accountIdToEmail.get(accountId);
+
+if(String.isNotBlank(funderEmail)){
+toAddresses.add(funderEmail);
+}*/
+                
+                
+                // Add lender contact emails in CC only if available
+                /* List<String> ccAddresses = new List<String>();
+for (Contact con : contacts) {
+if (String.isNotBlank(con.Email)) {
+ccAddresses.add(con.Email);
+}
+}
+system.debug('ccAddresses--'+ ccAddresses);*/
+                // Get CC User dynamically
+                User roieUser = [ SELECT Id, Name, Email, Profile.Name FROM User WHERE Name = 'Roie Raitses' LIMIT 1 ];
+                
+                List<String> toAddresses = new List<String>();
+                
+                if(wrapper.toContacts != null){
+                    
+                    for(ContactWrapper con : wrapper.toContacts){
+                        
+                        if(String.isNotBlank(con.Email)){
+                            toAddresses.add(con.Email);
+                            contactEmailList.add(con.Email);
+                        }
+                    }
+                }
+                
+                contactEmails = String.join(contactEmailList, ', ');
+                
+                List<String> ccAddresses = new List<String>();
+                
+                /*if(roieUser != null && String.isNotBlank(roieUser.Email)){
+                    ccAddresses.add(roieUser.Email);
+                }*/
+                ccAddresses.add('piyushr5406@gmail.com');
+                Messaging.SingleEmailMessage mail = new Messaging.SingleEmailMessage();
+                
+                mail.setToAddresses(toAddresses);
+                
+                // IMPORTANT
+                mail.setTreatTargetObjectAsRecipient(false);
+                
+                // Add one contact as target object
+                if (!contacts.isEmpty()) {
+                    mail.setTargetObjectId(contacts[0].Id);
+                }
+                mail.setToAddresses(toAddresses);
+                /*if (!ccAddresses.isEmpty()) {
+mail.setCcAddresses(ccAddresses);
+}*/
+                if(!ccAddresses.isEmpty()){
+                    mail.setCcAddresses(ccAddresses);
+                }
+                mail.setTreatTargetObjectAsRecipient(false);
+                // Set subject and body from payload
+                if (wrapper != null) {
+                    System.debug('### Setting Subject: ' + wrapper.subject);
+                    System.debug('### Setting HtmlBody: ' + wrapper.body);
+                    mail.setSubject(wrapper.subject);
+                    mail.setHtmlBody(wrapper.body);
+                } 
+                mail.setOrgWideEmailAddressId(orgEmail.Id);
+                mail.setSaveAsActivity(false);
+                
+                if (!emailAttachments.isEmpty()) {
+                    mail.setFileAttachments(emailAttachments);
+                }
+                
+                emailsToSend.add(mail);
+                system.debug('emailsToSend--'+ emailsToSend);
+                System.debug('### TO ADDRESSES: ' + toAddresses);
+                System.debug('### SUBJECT: ' + wrapper.subject);
+                lenderOrder.add(accountId);
+                
+            }
+            system.debug('submissionsToInsert--'+ submissionsToInsert);
+            if (!emailsToSend.isEmpty()) {
+                system.debug('inside the if');
+                Messaging.SendEmailResult[] sendResults = Messaging.sendEmail(emailsToSend);
+                system.debug('sendResults--' + sendResults);
+                
+                List<String> errorMessages = new List<String>();
+                
+                for (Integer i = 0; i < sendResults.size(); i++) {
+                    Messaging.SendEmailResult result = sendResults[i];
+                    Id lenderId = lenderOrder[i];
+                    String lenderName = accountIdToName.get(lenderId);
+                    
+                    if (result.isSuccess()) {
+                        Lender_Submission__c submission = new Lender_Submission__c();
+                        submission.Opportunity__c = opportunityId;
+                        submission.Name = 'New Submission - ' + lenderName;
+                        submission.Lender_Account__c = lenderId;
+                        submission.Status__c = 'Sent';
+                        submission.Submitted_Date__c = System.today();
+                        submission.Lender_Contacts__c = contactEmails;
+                        submission.Sent_By__c = UserInfo.getUserId();
+                        submissionsToInsert.add(submission);
+                    } else {
+                        for (Messaging.SendEmailError err : result.getErrors()) {
+                            errorMessages.add('Lender ' + lenderName + ': ' + err.getMessage());
+                        }
+                    }
+                }
+                
+                if (!submissionsToInsert.isEmpty()) {
+                    insert submissionsToInsert;
+                }
+                
+                if (!errorMessages.isEmpty()) {
+                    return String.join(errorMessages, ' | ');
+                }
+                
+                return 'Emails Sent Successfully To All Lenders';
+            }
+            
+            return 'No emails to send';
+        } catch (Exception e) {
+            System.debug('Exception: ' + e.getMessage());
+            return e.getMessage();
+            
+        }
+    }
+    @AuraEnabled
+    public static Map<String,String> getRenderedTemplate(Id opportunityId, String templateType){
+        
+        
+        Opportunity opp = [SELECT Id, Name, ContactId FROM Opportunity WHERE Id = :opportunityId];
+        
+        List<OpportunityContactRole> roles = [SELECT ContactId FROM OpportunityContactRole WHERE OpportunityId = :opportunityId LIMIT 1];
+        if(!roles.isEmpty()) System.debug('Contact from Role: ' + roles[0].ContactId);
+        String templateDevName;
+        
+        if(templateType == 'RENEWAL'){
+            templateDevName = 'Lender_Submission_Email_Renewal';
+        } else {
+            templateDevName = 'Lender_Submission_Email_New';
+        }
+        
+        System.debug('Selected Template: ' + templateDevName);
+        
+        EmailTemplate et = [ SELECT Id, Name, TemplateType, Subject, HtmlValue FROM EmailTemplate WHERE DeveloperName = :templateDevName LIMIT 1 ];
+        
+        Id whoId = opp.ContactId != null ? opp.ContactId : (!roles.isEmpty() ? roles[0].ContactId : null);
+            System.debug('Final WhoId: ' + whoId);
+        OrgWideEmailAddress orgEmail = [
+            SELECT Id, DisplayName, Address
+            FROM OrgWideEmailAddress
+            WHERE DisplayName = 'Lender Submission'
+            LIMIT 1
+        ];
+        
+        Messaging.SingleEmailMessage mail =
+            Messaging.renderStoredEmailTemplate(
+                et.Id,
+                whoId,
+                opportunityId
+            );
+        
+        Map<String,String> result = new Map<String,String>();
+        
+        result.put('subject', mail.getSubject());
+        
+        result.put('body', mail.getHtmlBody());
+        
+        result.put(
+            'fromEmail',
+            orgEmail.DisplayName +
+            ' <' +
+            orgEmail.Address +
+            '>'
+        );
+        
+        return result;
+    }
+    @AuraEnabled
+    public static List<Contact> getSelectedLenderConatcts(List<String> LenderIds){
+        try {
+            List<Contact> result = new List<Contact>();
+            
+            for(Contact cont :[SELECT Id,Email,Name,AccountId FROM Contact where AccountId  IN :LenderIds]){
+                if(cont.Email != null){
+                    result.add(cont);
+                }
+            }
+            return result;
+        } catch (Exception e) {
+            throw new AuraHandledException(e.getMessage());
+        }
+    }
+    private static String getMimeType(String ext) {
+        if (String.isBlank(ext)) return 'application/octet-stream';
+        
+        ext = ext.toLowerCase();
+        
+        if (ext == 'pdf') return 'application/pdf';
+        if (ext == 'png') return 'image/png';
+        if (ext == 'jpg' || ext == 'jpeg') return 'image/jpeg';
+        if (ext == 'doc') return 'application/msword';
+        if (ext == 'docx') return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+        if (ext == 'xls') return 'application/vnd.ms-excel';
+        if (ext == 'xlsx') return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+        if (ext == 'txt') return 'text/plain';
+        
+        return 'application/octet-stream';
+    }
+    // Wrapper class used to store lender email details such as lender Id, email subject, and email body.
+    public class ContactWrapper {
+        
+        public String Id;
+        
+        public String Name;
+        
+        public String Email;
+    }
+    
+    public class LenderEmailWrapper {
+        
+        public String lenderId;
+        
+        public String subject;
+        
+        public String body;
+        
+        public List<ContactWrapper> toContacts;
+    }
+}
